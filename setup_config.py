@@ -83,7 +83,8 @@ def find_room(username, password, area, target, *, apartment=None):
                 if not apartments:
                     raise RoomLookupError('西土城校区未找到该公寓，请填写学校电费页面上的公寓名称')
 
-            matches = []
+            exact_matches = []
+            partial_matches = []
             for building in apartments:
                 apt_id = building['partmentId']
                 for floor in list_items('floor', partmentId=apt_id):
@@ -91,10 +92,8 @@ def find_room(username, password, area, target, *, apartment=None):
                     for room in list_items('drom', partmentId=apt_id, floorId=floor_id):
                         number = str(room.get('dromNum', '')).strip().casefold()
                         label = str(room.get('dromName', '')).strip().casefold()
-                        if apartment is not None:
-                            if target not in (number, label):
-                                continue
-                        elif target not in number + label:
+                        exact = target in (number, label)
+                        if not exact and (apartment is not None or not (target in number or target in label)):
                             continue
                         match = {
                             'AREA_ID': int(area),
@@ -102,14 +101,14 @@ def find_room(username, password, area, target, *, apartment=None):
                             'FLOOR_ID': str(floor_id),
                             'ROOM_NUMBER': room['dromNum'],
                             'EXPECTED_APARTMENT_NAME': building['partmentName'],
+                            'EXPECTED_FLOOR_NAME': str(floor.get('floorName') or '').strip(),
                         }
-                        if apartment is None:
-                            return match
-                        matches.append(match)
+                        (exact_matches if exact else partial_matches).append(match)
+            matches = exact_matches or partial_matches
             if len(matches) == 1:
                 return matches[0]
             if matches:
-                raise RoomLookupError('找到多个相同房间，请填写电费页面上的完整房间号')
+                raise RoomLookupError('找到多个匹配的房间，请填写电费页面上的完整房间号')
     except (requests.RequestException, TypeError, ValueError, KeyError, AttributeError):
         raise RoomLookupError('暂时无法查询学校宿舍信息，请稍后重试') from None
     raise RoomLookupError('未找到该房间，请核对公寓名称和完整房间号')
@@ -210,6 +209,7 @@ def setup_config():
             return False
     else:
         dorm = {k: old[k] for k in dorm_keys}
+        dorm['EXPECTED_FLOOR_NAME'] = old.get('EXPECTED_FLOOR_NAME', '')
     print()
 
     # 其他设置
@@ -254,6 +254,7 @@ APARTMENT_ID = {str(dorm['APARTMENT_ID'])!r}
 FLOOR_ID = {str(dorm['FLOOR_ID'])!r}
 ROOM_NUMBER = {str(dorm['ROOM_NUMBER'])!r}
 EXPECTED_APARTMENT_NAME = {dorm['EXPECTED_APARTMENT_NAME']!r}
+EXPECTED_FLOOR_NAME = {dorm.get('EXPECTED_FLOOR_NAME', '')!r}
 
 # 邮件发送配置
 EMAIL_SMTP_SERVER = {smtp_server!r}

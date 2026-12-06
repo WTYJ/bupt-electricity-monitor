@@ -10,6 +10,7 @@
 import json
 import logging
 import math
+import re
 from datetime import datetime, timedelta
 from threading import Lock
 
@@ -41,6 +42,40 @@ def snap_recharge_amount(diff):
         if diff <= tier:
             return tier
     return round(diff, 1)  # 超过单档上限（可能多笔合并），如实保留
+
+
+def _floor_label(value):
+    name = str(value or '').strip().casefold()
+    numbered = re.fullmatch(r'第?(b?)([0-9]+)(?:楼|层)?', name)
+    if numbered:
+        return numbered[1] + str(int(numbered[2]))
+    return name
+
+
+def _room_numbers(data):
+    return {str(value).strip() for field in ('dromNum', 'dromNumber')
+            if (value := data.get(field)) is not None and str(value).strip()}
+
+
+def _meter_reading(data):
+    apartment = str(data.get('parName') or '').strip()
+    floor = _floor_label(data.get('floorName'))
+    total = storage.finite_number(data.get('totalActiveDisp'))
+    if not (apartment and floor) or total is None or total < 0:
+        return None
+    return (apartment, floor, _room_numbers(data)), total
+
+
+def _hidden_recharge(previous, current, pool_usage, max_usage):
+    """用可比的电表读数识别被同期耗电抵消的单档充值。"""
+    if previous is None or current is None or previous[0] != current[0]:
+        return 0
+    metered_usage = current[1] - previous[1]
+    if not 0 < metered_usage <= max_usage:
+        return 0
+    # 差值经两个读数及两池余额相减，留少量舍入误差。
+    return next((tier for tier in RECHARGE_TIERS
+                 if abs(metered_usage - pool_usage - tier) <= 0.05 and pool_usage + tier <= max_usage), 0)
 
 
 class ElectricMonitor:
@@ -186,32 +221,39 @@ class ElectricMonitor:
 
                 # 提取数据
                 raw_data = electric_data.get('d', {}).get('data', {})
+                if not isinstance(raw_data, dict):
+                    raise ValueError('学校电表数据结构无效')
 
-                # 校验公寓名，防止接口偶发返回其他房间的数据污染记录
-                expected_name = getattr(config, 'EXPECTED_APARTMENT_NAME', '')
-                returned_name = str(raw_data.get('parName', ''))
+                # 核对学校响应提供的宿舍标识，避免误采集其他房间。
+                expected_name = str(getattr(config, 'EXPECTED_APARTMENT_NAME', '') or '').strip()
+                returned_name = str(raw_data.get('parName') or '').strip()
                 if expected_name and returned_name != expected_name:
-                    logging.error(f"接口返回的公寓名不匹配: 期望[{expected_name}], 实际[{returned_name}]，本次数据不保存")
                     self.collection_error = '学校返回的公寓与配置不一致，请核对宿舍信息。'
+                # 旧配置的查询参数有时直接使用楼层号或显示名称。
+                expected_floor = str(getattr(config, 'EXPECTED_FLOOR_NAME', '') or '').strip()
+                legacy_floor = str(floor_id).strip()
+                if not expected_floor and re.fullmatch(r'(?:第?b?[0-9]+[楼层]|b?[0-9]{1,2})', legacy_floor, re.I):
+                    expected_floor = legacy_floor
+                returned_floor = _floor_label(raw_data.get('floorName'))
+                if expected_floor and returned_floor and returned_floor != _floor_label(expected_floor):
+                    self.collection_error = '学校返回的楼层与配置不一致，请核对宿舍信息。'
+                returned_rooms = _room_numbers(raw_data)
+                if returned_rooms and returned_rooms != {str(room_number).strip()}:
+                    self.collection_error = '学校返回的房间号与配置不一致，请核对宿舍信息。'
+                if self.collection_error:
+                    logging.error(self.collection_error)
                     return None
 
                 # 学校赠送池（freeEnd）优先扣费：真实可用电量 = 付费余额 + 赠送余量
-                surplus_value = raw_data.get('surplus')
-                if surplus_value is None or isinstance(surplus_value, bool):
-                    raise ValueError('缺少有效付费余量 surplus')
-                surplus = float(surplus_value)
-                free_pool = float(raw_data.get('freeEnd') or 0)
-                balance = surplus + free_pool
-                if not math.isfinite(balance):
-                    raise ValueError('付费或赠送余量不是有限数值')
+                surplus, free_pool = storage.read_pools(raw_data)
                 data = {
-                    'balance': balance,  # 总可用电量(度)
+                    'balance': surplus + free_pool,  # 总可用电量(度)
                     'free_pool': free_pool,  # 其中学校赠送部分(度)
-                    'total_usage': float(raw_data.get('totalActiveDisp') or 0),  # 电表累计示数(度)。注意: vTotal是电压不是用电量
-                    'power': float(raw_data.get('pTotal') or 0),  # 实时有功功率(千瓦)
+                    'total_usage': storage.finite_number(raw_data.get('totalActiveDisp')),  # 电表累计示数(度)
+                    'power': storage.finite_number(raw_data.get('pTotal')),  # 实时有功功率(千瓦)
                     'usage_today': None,  # 今日用电量（从原始数据无法直接获取，设为None）
                     'usage_month': None,  # 本月用电量（从原始数据无法直接获取，设为None）
-                    'price': float(raw_data.get('price', 0.48)),  # 电价
+                    'price': storage.finite_number(raw_data.get('price', 0.48)),  # 电价
                     'query_time': raw_data.get('time', ''),  # 查询时间
                     'apartment': raw_data.get('parName', ''),  # 公寓名称
                     'floor': raw_data.get('floorName', ''),  # 楼层
@@ -233,7 +275,7 @@ class ElectricMonitor:
                 logging.error(f"响应内容: {response.text[:500]}")
                 self.collection_error = '学校返回的电费数据无法读取，请稍后重试。'
                 return None
-            except (TypeError, ValueError, KeyError) as e:
+            except (TypeError, ValueError, KeyError, AttributeError) as e:
                 logging.error(f"电费数据解析错误: {e}")
                 self.collection_error = '学校返回的电费数据不完整，请稍后重试。'
                 return None
@@ -299,15 +341,9 @@ class ElectricMonitor:
         # 跨月区间也能按天拆分，不会因为配不出区间而显示 0。
         month_usage = self.month_usage_allocated()
 
-        # 余额趋势：24小时按小时、30天按天
-        # （曾有一个 12 个月的 monthly 序列，前端从未使用，已删除）
-        balance_trend_hourly = storage.balance_trend(
-            "strftime('%Y-%m-%d %H:00:00', timestamp)",
-            '-24 hours')
-        balance_trend_daily = storage.balance_trend(
-            "date(timestamp)",
-            '-30 days',
-            drop_early_tail=True)  # 停服日（日末无读数）不画点，避免假平台
+        balance_trend_hourly, hourly_gaps = self.balance_history('-24 hours', hourly=True)
+        start_date = datetime.now().date() - timedelta(days=29)
+        balance_trend_daily, daily_gaps = self.balance_history(start_at=f'{start_date} 00:00:00')
 
         # 每日用电量（柱状图用）：区间按时间占比分摊到天，空档天由前后区间线性估算
         daily_usage = self.daily_usage_trend(30)
@@ -315,12 +351,7 @@ class ElectricMonitor:
         # 实时功率（来自最新记录原始数据中的pTotal，单位千瓦；vTotal是电压，不是用电量）
         current_power = None
         if latest and latest[-1]:
-            try:
-                meter = json.loads(latest[-1]).get('d', {}).get('data', {}) or {}
-                pt = meter.get('pTotal')
-                current_power = float(pt) if pt not in (None, '') else None
-            except (ValueError, TypeError):
-                current_power = None
+            current_power = storage.finite_number(storage.school_data(latest[-1]).get('pTotal'))
 
         # 电量预测（阈值统一使用 LOW_BALANCE_THRESHOLD）
         prediction = self.predict()
@@ -337,9 +368,45 @@ class ElectricMonitor:
             'month_usage': month_usage if month_usage is not None else 0.0,
             'balance_trend_hourly': balance_trend_hourly,
             'balance_trend_daily': balance_trend_daily,
+            'balance_gaps_hourly': hourly_gaps,
+            'balance_gaps_daily': daily_gaps,
             'daily_usage': daily_usage,
             'prediction': prediction
         }
+
+    def balance_history(self, since=None, *, hourly=False, start_at=None):
+        """返回实测余额及各缺测区间的估算用量。"""
+        bucket = "strftime('%Y-%m-%d %H:00:00', timestamp)" if hourly else "date(timestamp)"
+        period = timedelta(hours=1) if hourly else timedelta(days=1)
+        samples = storage.balance_trend(
+            bucket, since, drop_early_tail=not hourly, start_at=start_at, include_timestamp=True,
+        )
+        points = [(label, balance) for label, balance, _ in samples]
+        gaps = [
+            (left, right)
+            for left, right in zip(samples, samples[1:])
+            if datetime.fromisoformat(right[0]) - datetime.fromisoformat(left[0]) > period
+        ]
+        if not gaps:
+            return points, []
+
+        # 按真正的采样时刻取区间，避免把起止日其余用量也算进断档。
+        intervals = {
+            start: (end, usage)
+            for start, end, _, usage in self._pool_intervals(gaps[0][0][2], gaps[-1][1][2])
+        }
+        estimates = []
+        for (left_label, _, left_time), (right_label, _, right_time) in gaps:
+            cursor = datetime.fromisoformat(left_time)
+            end = datetime.fromisoformat(right_time)
+            used = 0.0
+            while cursor < end and cursor in intervals:
+                cursor, usage = intervals[cursor]
+                used += usage
+            # 有被过滤的异常区间时无法覆盖整个断档，保留空白。
+            if cursor == end:
+                estimates.append((left_label, right_label, used))
+        return points, estimates
 
     def avg_daily_usage(self, preferred_days=7):
         """日均用电量（度/天）：优先最近 preferred_days 天，样本不足时逐级放宽。
@@ -460,6 +527,7 @@ class ElectricMonitor:
         学校赠送池（freeEnd）优先扣费，消耗按两个池子分别计算再相加：
         - 付费池下降 = 付费消耗；付费池上升 = 充值，按固定档位还原后计入
         - 赠送池下降 = 赠送消耗；赠送池上升 = 学校到账，该区间赠送消耗记 0（误差<1度/区间）
+        - 付费池未上升且无赠送到账时，用可比的累计示数识别被耗电抵消的充值
         - 折算日均超过 PREDICTION_MAX_DAILY_RATE 的区间视为异常丢弃
         """
         try:
@@ -472,25 +540,32 @@ class ElectricMonitor:
 
         max_daily_rate = float(getattr(config, 'PREDICTION_MAX_DAILY_RATE', 50.0))
         intervals = []
-        prev = None  # (time, surplus, free)
+        prev = None
         for ts, balance, raw in rows:
             try:
                 cur_time = datetime.fromisoformat(str(ts))
             except ValueError:
                 prev = None
                 continue
-            cur_surplus, cur_free = storage.parse_pools(raw, float(balance))
+            data = storage.school_data(raw)
+            try:
+                cur_surplus, cur_free = storage.read_pools(data)
+                cur_meter = _meter_reading(data)
+            except ValueError:
+                cur_surplus, cur_free = float(balance), 0.0
+                cur_meter = None
             if prev is not None:
-                span = (cur_time - prev[0]).total_seconds() / 86400.0
-                paid = prev[1] - cur_surplus
-                if paid < 0:
-                    rise = -paid
-                    paid = snap_recharge_amount(rise) - rise
-                free = max(0.0, prev[2] - cur_free)
-                drop = max(paid, 0.0) + free
-                if span > 0 and drop <= max_daily_rate * span:
-                    intervals.append((prev[0], cur_time, span, drop))
-            prev = (cur_time, cur_surplus, cur_free)
+                prev_time, prev_surplus, prev_free, prev_meter = prev
+                span = (cur_time - prev_time).total_seconds() / 86400.0
+                paid_change = prev_surplus - cur_surplus
+                paid = paid_change if paid_change >= 0 else snap_recharge_amount(-paid_change) + paid_change
+                drop = max(paid, 0.0) + max(0.0, prev_free - cur_free)
+                max_usage = max_daily_rate * span
+                if paid_change >= 0 and prev_free >= cur_free:
+                    drop += _hidden_recharge(prev_meter, cur_meter, drop, max_usage)
+                if span > 0 and drop <= max_usage:
+                    intervals.append((prev_time, cur_time, span, drop))
+            prev = (cur_time, cur_surplus, cur_free, cur_meter)
         return intervals
 
     def _samples_since(self, cutoff_str, until_str=None):

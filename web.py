@@ -51,6 +51,12 @@ def create_app(monitor, reschedule=None, *, updates=None, next_check=None):
         # 避免浏览器经非本机域名访问回环地址上的管理接口。
         if not host_is_trusted(request.host, ('localhost', '127.0.0.1', '[::1]')):
             abort(400)
+        if request.method in ('POST', 'PUT', 'PATCH', 'DELETE'):
+            origin = request.headers.get('Origin')
+            site = request.headers.get('Sec-Fetch-Site')
+            # 浏览器写入只接受本仪表盘发起的请求，兼容不发送浏览器头的本地脚本。
+            if (origin is not None and origin != request.host_url.rstrip('/')) or site in ('cross-site', 'same-site'):
+                abort(403)
 
     # 模板过滤器：把列表/字典序列化为 JSON（index.html 的图表数据用）
     @app.template_filter('tojsonfilter')
@@ -112,6 +118,8 @@ def create_app(monitor, reschedule=None, *, updates=None, next_check=None):
             records=render_template('dashboard_records.html', **context),
             hourly=stats['balance_trend_hourly'],
             daily=stats['balance_trend_daily'],
+            hourly_gaps=stats['balance_gaps_hourly'],
+            daily_gaps=stats['balance_gaps_daily'],
             daily_usage=stats['daily_usage'],
         )
 
@@ -127,8 +135,10 @@ def create_app(monitor, reschedule=None, *, updates=None, next_check=None):
     @app.route('/api/charts/history')
     def api_chart_history():
         """获取电量趋势和每日用量的全量日序列。"""
+        balances, gaps = monitor.balance_history()
         return jsonify(
-            balance_trend_daily=storage.balance_trend("date(timestamp)", drop_early_tail=True),
+            balance_trend_daily=balances,
+            balance_gaps_daily=gaps,
             daily_usage=monitor.daily_usage_trend(None),
         )
 
@@ -271,6 +281,7 @@ APARTMENT_ID = {values.get('APARTMENT_ID', '')!r}
 FLOOR_ID = {values.get('FLOOR_ID', '')!r}
 ROOM_NUMBER = {values.get('ROOM_NUMBER', '')!r}
 EXPECTED_APARTMENT_NAME = {values.get('EXPECTED_APARTMENT_NAME', '')!r}
+EXPECTED_FLOOR_NAME = {values.get('EXPECTED_FLOOR_NAME', '')!r}
 
 # 邮箱配置
 EMAIL_USERNAME = {values.get('EMAIL_USERNAME', '')!r}
@@ -444,11 +455,7 @@ def _csv_value(value):
 
 
 def _export_power(raw):
-    try:
-        power = float(json.loads(raw)['d']['data']['pTotal'])
-        return power if math.isfinite(power) else None
-    except (TypeError, ValueError, KeyError, OverflowError):
-        return None
+    return storage.finite_number(storage.school_data(raw).get('pTotal'))
 
 
 def _dorm_info():
@@ -461,7 +468,7 @@ def _dorm_info():
     return {
         'campus': campus.get(str(config.AREA_ID), '未记录'),
         'apartment': apartment,
-        'floor': str(config.FLOOR_ID).strip(),
+        'floor': str(getattr(config, 'EXPECTED_FLOOR_NAME', '') or config.FLOOR_ID).strip(),
         'room': str(config.ROOM_NUMBER).strip(),
     }
 

@@ -16,6 +16,8 @@ FLOOR_ID = "你的楼层"
 ROOM_NUMBER = "你的房间号"
 # 公寓名称校验（防止接口偶发返回其他房间的数据污染记录）
 EXPECTED_APARTMENT_NAME = "你的公寓名"
+# 楼层显示名称由配置向导查询，旧配置可留空
+EXPECTED_FLOOR_NAME = ""
 
 # 邮件发送配置
 EMAIL_SMTP_SERVER = "smtp.qq.com"  # QQ邮箱SMTP服务器

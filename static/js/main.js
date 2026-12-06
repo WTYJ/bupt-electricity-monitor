@@ -1,5 +1,6 @@
 // 全局变量
 let hourlyChartData, dailyChartData, dailyUsageData = [];
+let hourlyBalanceGaps = [], dailyBalanceGaps = [];
 let currentChart = 'daily'; // 当前显示的图表类型
 let dailyUsageRange = 7; // 每日用电量柱状图的时间范围（天）
 let chartHistory;
@@ -68,6 +69,8 @@ document.addEventListener('DOMContentLoaded', function() {
         try {
             hourlyChartData = JSON.parse(chartDataEl.dataset.hourly || '[]');
             dailyChartData = JSON.parse(chartDataEl.dataset.daily || '[]');
+            hourlyBalanceGaps = JSON.parse(chartDataEl.dataset.hourlyGaps || '[]');
+            dailyBalanceGaps = JSON.parse(chartDataEl.dataset.dailyGaps || '[]');
             dailyUsageData = JSON.parse(chartDataEl.dataset.dailyUsage || '[]');
         } catch (e) {
             console.error('图表数据解析错误:', e);
@@ -327,6 +330,8 @@ function applyDashboardSnapshot(data) {
     dashboardNeedsRefresh = false;
     hourlyChartData = data.hourly;
     dailyChartData = data.daily;
+    hourlyBalanceGaps = data.hourly_gaps || [];
+    dailyBalanceGaps = data.daily_gaps || [];
     dailyUsageData = data.daily_usage;
     chartHistoryRequest?.abort();
     chartHistoryRequest = null;
@@ -759,17 +764,30 @@ function showChartHistoryStatus(canvasId, statusId, needsHistory) {
     return visible;
 }
 
+function recentCalendarDays(data, days) {
+    const today = new Date();
+    const year = today.getFullYear();
+    const month = today.getMonth();
+    const day = today.getDate();
+    const start = new Date(Date.UTC(year, month, day - days + 1)).toISOString().slice(0, 10);
+    const end = new Date(Date.UTC(year, month, day)).toISOString().slice(0, 10);
+    return (data || []).filter(([label]) => label >= start && label <= end);
+}
+
 // 绘制所有图表
 function drawCharts() {
+    const estimateNote = document.getElementById('trendEstimateNote');
+    if (estimateNote) estimateNote.hidden = true;
     if (currentChart === 'hourly') {
-        drawChart('hourlyChart', hourlyChartData, 'hourly');
+        drawChart('hourlyChart', hourlyChartData, 'hourly', hourlyBalanceGaps);
     } else if (currentChart === 'daily') {
-        drawChart('dailyChart', (dailyChartData || []).slice(-7), 'daily');
+        drawChart('dailyChart', recentCalendarDays(dailyChartData, 7), 'daily', dailyBalanceGaps);
     } else {
         const all = currentChart === 'all';
         if (!showChartHistoryStatus('monthlyChart', 'balanceHistoryStatus', all)) {
-            const balances = all ? chartHistory.balance_trend_daily : dailyChartData;
-            drawChart('monthlyChart', balances, all ? 'all' : 'daily');
+            const balances = all ? chartHistory.balance_trend_daily : recentCalendarDays(dailyChartData, 30);
+            const gaps = all ? chartHistory.balance_gaps_daily : dailyBalanceGaps;
+            drawChart('monthlyChart', balances, all ? 'all' : 'daily', gaps);
         } else {
             chartInspectors.get('monthlyChart')?.setPlot(null);
         }
@@ -813,7 +831,7 @@ function chartPalette() {
     return palette;
 }
 
-function drawChart(canvasId, chartData, chartType) {
+function drawChart(canvasId, chartData, chartType, gapUsage = []) {
     const canvas = document.getElementById(canvasId);
     if (!canvas) return;
     const inspector = chartInspectors.get(canvasId);
@@ -852,18 +870,6 @@ function drawChart(canvasId, chartData, chartType) {
     };
     const chartWidth = width - margin.left - margin.right;
     const chartHeight = height - margin.top - margin.bottom;
-    const balances = points.map(item => item.value);
-    const dataMax = Math.max(...balances);
-    const dataMin = Math.min(...balances);
-    const padding = (dataMax - dataMin || Math.max(Math.abs(dataMax) * 0.08, 1)) * 0.12;
-    const lower = dataMin < 0 ? dataMin - padding : Math.max(0, dataMin - padding);
-    const upper = dataMax + padding;
-    const tickStep = chartAxisStep(upper - lower);
-    const firstTick = Math.floor(lower / tickStep);
-    const lastTick = Math.ceil(upper / tickStep);
-    const maxBalance = lastTick * tickStep;
-    const balanceRange = (lastTick - firstTick) * tickStep;
-    const pointY = value => margin.top + (maxBalance - value) / balanceRange * chartHeight;
 
     // 横轴：优先按真实时间等比分布（无记录的小时/日期不再被压缩），
     // 时间解析失败或只有一个点时退回等间距
@@ -876,45 +882,121 @@ function drawChart(canvasId, chartData, chartType) {
     const xForTime = time => margin.left + (span > 0 ? (time - start) / span * chartWidth : 0);
     const positions = times.map((time, index) => useTime ? xForTime(time) : margin.left + stepX * index);
     const pointX = index => positions[index];
+    const bucketMs = chartType === 'hourly' ? 3600000 : 86400000;
+    const segments = [];
+    let first = 0;
+    for (let i = 1; i < points.length; i++) {
+        if (useTime && times[i] - times[i - 1] > bucketMs) {
+            segments.push([first, i - 1]);
+            first = i;
+        }
+    }
+    segments.push([first, points.length - 1]);
+    const usageByStart = new Map(gapUsage.map(([start, end, usage]) => [start, { end, usage }]));
+    const estimates = [];
+    for (let i = 1; i < segments.length; i++) {
+        const left = segments[i - 1][1];
+        const right = segments[i][0];
+        const start = points[left];
+        const gap = usageByStart.get(start.label);
+        if (!gap || gap.end !== points[right].label || start.value <= 0) continue;
+        if (!Number.isFinite(gap.usage) || gap.usage < 0) continue;
+        // 充值时间未知。只绘制耗电部分，余额估算到零后停止。
+        const fraction = gap.usage > start.value ? start.value / gap.usage : 1;
+        estimates.push({
+            left,
+            endX: pointX(left) + (pointX(right) - pointX(left)) * fraction,
+            endValue: Math.max(0, start.value - gap.usage),
+        });
+    }
+
+    const balances = points.map(item => item.value);
+    const dataMax = Math.max(...balances);
+    const dataMin = Math.min(...balances, ...estimates.map(item => item.endValue));
+    const padding = (dataMax - dataMin || Math.max(Math.abs(dataMax) * 0.08, 1)) * 0.12;
+    const lower = dataMin < 0 ? dataMin - padding : Math.max(0, dataMin - padding);
+    const upper = dataMax + padding;
+    const tickStep = chartAxisStep(upper - lower);
+    const firstTick = Math.floor(lower / tickStep);
+    const lastTick = Math.ceil(upper / tickStep);
+    const maxBalance = lastTick * tickStep;
+    const balanceRange = (lastTick - firstTick) * tickStep;
+    const pointY = value => margin.top + (maxBalance - value) / balanceRange * chartHeight;
+    const readingRadius = useTime ? Math.max(4, bucketMs / span * chartWidth / 2) : Infinity;
     const plot = {
         points, left: margin.left, right: margin.left + chartWidth,
         top: margin.top, bottom: margin.top + chartHeight, width, height, pointY,
-        centerX: pointX, findIndex: x => nearestChartPoint(positions, x), markPoint: true,
+        centerX: pointX,
+        findIndex(x) {
+            const index = nearestChartPoint(positions, x);
+            return Math.abs(x - pointX(index)) <= readingRadius ? index : undefined;
+        },
+        markPoint: true,
     };
     inspector?.setPlot(plot);
     drawChartGrid(ctx, plot, tickStep, firstTick, lastTick, p);
 
-    const buildLinePath = () => {
-        ctx.beginPath();
-        points.forEach((point, index) => {
-            const x = pointX(index);
-            const y = pointY(point.value);
-            if (index === 0) ctx.moveTo(x, y);
-            else ctx.lineTo(x, y);
-        });
+    const traceSegment = (first, last) => {
+        ctx.moveTo(pointX(first), pointY(points[first].value));
+        for (let i = first + 1; i <= last; i++) {
+            ctx.lineTo(pointX(i), pointY(points[i].value));
+        }
     };
 
-    // 面积渐变让趋势更易扫读，但保持透明，不遮盖刻度。
-    buildLinePath();
-    ctx.lineTo(pointX(points.length - 1), margin.top + chartHeight);
-    ctx.lineTo(pointX(0), margin.top + chartHeight);
-    ctx.closePath();
+    // 各段分别绘制，缺少采样的小时或日期留空。
+    ctx.beginPath();
+    for (const [first, last] of segments) {
+        if (first === last) continue;
+        traceSegment(first, last);
+        ctx.lineTo(pointX(last), plot.bottom);
+        ctx.lineTo(pointX(first), plot.bottom);
+        ctx.closePath();
+    }
     const fill = ctx.createLinearGradient(0, margin.top, 0, margin.top + chartHeight);
     fill.addColorStop(0, p.fillTop);
     fill.addColorStop(1, p.fillBottom);
     ctx.fillStyle = fill;
     ctx.fill();
 
-    buildLinePath();
+    if (estimates.length) {
+        const estimateNote = document.getElementById('trendEstimateNote');
+        if (estimateNote) estimateNote.hidden = false;
+        ctx.save();
+        ctx.setLineDash([5, 4]);
+        ctx.strokeStyle = p.text;
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        for (const { left, endX, endValue } of estimates) {
+            ctx.moveTo(pointX(left), pointY(points[left].value));
+            ctx.lineTo(endX, pointY(endValue));
+        }
+        ctx.stroke();
+        ctx.restore();
+    }
+
+    ctx.beginPath();
+    for (const [first, last] of segments) {
+        if (first !== last) traceSegment(first, last);
+    }
     ctx.strokeStyle = p.line;
     ctx.lineWidth = 2.5;
     ctx.lineJoin = 'round';
     ctx.lineCap = 'round';
     ctx.stroke();
 
-    // 仅突出最后一个点，避免 30 天数据全部打标签。
     const lastIndex = points.length - 1;
     const lastPoint = points[lastIndex];
+    // 单独的采样仍用小圆点显示，最新读数保留原有强调样式。
+    ctx.beginPath();
+    for (const [first, last] of segments) {
+        if (first !== last || last === lastIndex) continue;
+        const x = pointX(last);
+        const y = pointY(points[last].value);
+        ctx.moveTo(x + 3, y);
+        ctx.arc(x, y, 3, 0, Math.PI * 2);
+    }
+    ctx.fillStyle = p.line;
+    ctx.fill();
     ctx.fillStyle = p.pointFill;
     ctx.strokeStyle = p.line;
     ctx.lineWidth = 3;
@@ -1072,7 +1154,7 @@ function drawDailyUsageChart() {
     ctx.clearRect(0, 0, width, height);
     const p = chartPalette();
 
-    const usage = all ? chartHistory.daily_usage : (dailyUsageData || []).slice(-dailyUsageRange);
+    const usage = all ? chartHistory.daily_usage : recentCalendarDays(dailyUsageData, dailyUsageRange);
     const points = usage
         .map(item => ({ label: String(item[0]), value: Number(item[1]) }))
         .filter(item => Number.isFinite(item.value));

@@ -75,6 +75,7 @@
                 <div class="section-heading chart-heading">
                     <div>
                         <h2 id="trendHeading">电量趋势</h2>
+                        <p id="trendEstimateNote" class="section-sub" hidden>虚线按缺测期间的平均用电量估算</p>
                     </div>
                     <div class="chart-tabs" role="group" aria-label="趋势时间范围">
                         <button class="chart-tab" type="button" aria-pressed="false" onclick="switchChart('hourly')" data-chart="hourly">24 小时</button>
@@ -363,6 +364,8 @@
          data-revision="{{ revision }}"
          data-hourly='{{ (stats.balance_trend_hourly | tojsonfilter) | safe if (stats.balance_trend_hourly) else "[]" }}'
          data-daily='{{ (stats.balance_trend_daily | tojsonfilter) | safe if (stats.balance_trend_daily) else "[]" }}'
+         data-hourly-gaps='{{ stats.balance_gaps_hourly | default([]) | tojson }}'
+         data-daily-gaps='{{ stats.balance_gaps_daily | default([]) | tojson }}'
          data-daily-usage='{{ (stats.daily_usage | tojsonfilter) | safe if (stats.daily_usage) else "[]" }}'
          hidden>
     </div>

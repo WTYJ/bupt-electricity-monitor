@@ -10,6 +10,7 @@
 
 import json
 import logging
+import math
 import sqlite3
 from contextlib import closing, contextmanager
 from datetime import datetime
@@ -54,17 +55,41 @@ def init_db():
     backfill_balance_with_free_pool()
 
 
-def parse_pools(raw, fallback_balance=None):
-    """从原始响应拆出 (付费余额 surplus, 赠送余量 freeEnd)。
+def finite_number(value):
+    """读取学校的数字或数字字符串，无法使用时返回 None。"""
+    if isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return number if math.isfinite(number) else None
 
-    解析失败时回退为 (fallback_balance, 0)，保证旧数据/异常数据仍可参与计算。
-    surplus 缺失（None/空串/非数字）同样走回退。
-    """
+
+def school_data(raw):
+    """读取已保存响应的电表数据。"""
     try:
         data = json.loads(raw).get('d', {}).get('data', {})
-        surplus = float(data.get('surplus'))
-        return surplus, float(data.get('freeEnd') or 0)
     except (TypeError, ValueError, AttributeError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def read_pools(data):
+    """从学校响应读取付费和赠送余量。旧接口省略赠送字段或留空时余量为零。"""
+    surplus = finite_number(data.get('surplus'))
+    free_value = data.get('freeEnd', '')
+    free = 0.0 if isinstance(free_value, str) and not free_value.strip() else finite_number(free_value)
+    if surplus is None or free is None or not math.isfinite(surplus + free):
+        raise ValueError('缺少有效的付费或赠送余量')
+    return surplus, free
+
+
+def parse_pools(raw, fallback_balance=None):
+    """从原始响应拆出两池余量，数据缺失时沿用已存余额参与计算。"""
+    try:
+        return read_pools(school_data(raw))
+    except ValueError:
         return (fallback_balance if fallback_balance is not None else 0.0), 0.0
 
 
@@ -74,9 +99,7 @@ def backfill_balance_with_free_pool():
     旧版本只存 surplus；学校赠送（freeEnd）出现后，真实可用电量 = surplus + freeEnd。
     回填依据每条记录自带的 raw_data，幂等：已回填的行（balance 已等于两者之和）不再改动。
 
-    注意：raw_data 里解析不出 surplus 的行**必须原样跳过**，不能当作 0 回填——
-    那会把历史余额清零。（parse_pools 的 fallback 是给"参与计算"用的，
-    回填场景不能用它兜底，故此处显式判断 surplus 是否为 None。）
+    解析不出有效余量的行原样保留，避免把错误的接口值写入历史余额。
     """
     with _connect() as conn:
         rows = conn.execute('SELECT id, balance, raw_data FROM electric_records').fetchall()
@@ -85,12 +108,9 @@ def backfill_balance_with_free_pool():
             if balance is None or not raw:
                 continue
             try:
-                surplus = float(json.loads(raw).get('d', {}).get('data', {}).get('surplus'))
-            except (TypeError, ValueError, AttributeError):
-                continue  # 解析失败：跳过，绝不写入
-            if surplus is None:
+                surplus, free = read_pools(school_data(raw))
+            except ValueError:
                 continue
-            _, free = parse_pools(raw)
             expected = surplus + free
             if abs(balance - expected) > 0.001:
                 conn.execute('UPDATE electric_records SET balance = ? WHERE id = ?', (expected, record_id))
@@ -168,7 +188,7 @@ def recent_records(limit=20):
         ''', (limit,)).fetchall()
 
 
-def balance_trend(bucket_expr, since_expr=None, drop_early_tail=False):
+def balance_trend(bucket_expr, since_expr=None, drop_early_tail=False, *, start_at=None, include_timestamp=False):
     """按时间粒度聚合的余额趋势：每个分组的点是该组**最晚一条记录**的余额
     （当天结束时剩多少度），而不是全组平均——平均值会产生一天中任何
     时刻都不存在的数字，且充值日会被严重拉偏。
@@ -178,14 +198,18 @@ def balance_trend(bucket_expr, since_expr=None, drop_early_tail=False):
 
     drop_early_tail=True（仅按天分组用）：跳过"当日最晚记录在中午之前"的停服日
     ——这种日子的最晚记录其实是当天起点，画出来会造成假平台（如整天停服时
-    日末余额未知）；跳过后折线直接跨过停服日。最新一天（进行中）始终保留。
-    since_expr 为 None 时从最早记录开始聚合。
+    日末余额未知）。最新一天（进行中）始终保留。
+    since_expr 限制相对时间窗口，start_at 可包含指定自然日的午夜记录。
+    include_timestamp 为 True 时，同时返回该点实际采样的时间。
     """
     where = 'balance IS NOT NULL'
     params = ()
     if since_expr is not None:
         where += " AND timestamp > datetime('now', 'localtime', ?)"
         params = (since_expr,)
+    if start_at is not None:
+        where += " AND timestamp >= ?"
+        params += (start_at,)
     tail_filter = ''
     if drop_early_tail:
         tail_filter = f'''
@@ -195,8 +219,9 @@ def balance_trend(bucket_expr, since_expr=None, drop_early_tail=False):
               )'''
         params += params
     with _connect() as conn:
+        columns = 'label, balance, timestamp' if include_timestamp else 'label, balance'
         return conn.execute(f'''
-            SELECT label, balance FROM (
+            SELECT {columns} FROM (
                 SELECT {bucket_expr} AS label, balance, timestamp,
                        ROW_NUMBER() OVER (
                            PARTITION BY {bucket_expr}
@@ -266,7 +291,7 @@ def has_recent_alert(alert_type, hours=24):
         row = conn.execute('''
             SELECT COUNT(*) FROM alerts
             WHERE alert_type = ?
-            AND timestamp > datetime('now', 'localtime', ?)
+            AND timestamp > datetime('now', ?)
             AND sent = 1
         ''', (alert_type, f'-{hours} hours')).fetchone()
     return (row[0] or 0) > 0

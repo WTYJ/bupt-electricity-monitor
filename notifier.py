@@ -9,6 +9,7 @@
 
 import logging
 import smtplib
+import ssl
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from datetime import datetime
@@ -42,10 +43,10 @@ def _send(subject, body):
         return 0
 
     sender = settings['EMAIL_USERNAME']
-    server = smtplib.SMTP(settings['EMAIL_SMTP_SERVER'], settings['EMAIL_SMTP_PORT'])
+    server = smtplib.SMTP(settings['EMAIL_SMTP_SERVER'], settings['EMAIL_SMTP_PORT'], timeout=10)
     sent_count = 0
     try:
-        server.starttls()
+        server.starttls(context=ssl.create_default_context())
         server.login(sender, settings['EMAIL_PASSWORD'])
 
         for email in recipients:
@@ -61,7 +62,11 @@ def _send(subject, body):
             except Exception as e:
                 logging.error(f"发送邮件到 {email} 失败: {str(e)}")
     finally:
-        server.quit()
+        try:
+            server.quit()
+        except (OSError, smtplib.SMTPException) as e:
+            logging.warning(f"关闭 SMTP 会话失败: {e}")
+            server.close()
     return sent_count
 
 
