@@ -409,30 +409,12 @@ class ElectricMonitor:
         return points, estimates
 
     def avg_daily_usage(self, preferred_days=7):
-        """日均用电量（度/天）：优先最近 preferred_days 天，样本不足时逐级放宽。
-
-        动机：间隔很久才打开时，短窗口里可能只有刚采到的一条记录。区间需要
-        相邻两条记录才能配对，单条记录会得到 0——这是用户实际遇到的问题
-        （距上次记录隔了十天，首屏日均显示 0，采到第二条才恢复）。
-
-        日均是**速率**，跨数据空洞按时间加权平均是合理估计（与 predict 的
-        窗口放宽同思路），所以这里放宽窗口而不是显示 0。
-
-        Returns:
-            (日均速率 or None, 实际观测天数, 采用的窗口天数)
-        """
-        candidates = []
-        for d in (preferred_days, max(preferred_days, 14), 30):
-            if d not in candidates:
-                candidates.append(d)
-        for days in candidates:
-            samples = self.collect_usage_intervals(days)
-            if not samples:
-                continue
-            total_drop = sum(s['drop'] for s in samples)
-            total_span = sum(s['span'] for s in samples)
-            if total_span > 0:
-                return round(total_drop / total_span, 2), round(min(total_span, days), 2), days
+        """返回日均用电、观测天数和窗口天数；没有完整区间时放宽窗口。"""
+        candidates = tuple(dict.fromkeys((preferred_days, max(preferred_days, 14), 30)))
+        for days, intervals in self._usage_windows(candidates):
+            usage_rate, observed_days = self._weighted_avg_rate(intervals)
+            if observed_days > 0:
+                return round(usage_rate, 2), round(min(observed_days, days), 2), days
         return None, 0.0, preferred_days
 
     def month_usage_allocated(self):
@@ -454,12 +436,24 @@ class ElectricMonitor:
         prefix = month_start.strftime('%Y-%m-')
         return round(sum(v for k, v in daily if k.startswith(prefix)), 2)
 
-    def collect_usage_intervals(self, lookback_days=30, *, sampled_at=None):
-        """读取以当前时间或指定采样时间为终点的用电样本。"""
-        end = sampled_at if sampled_at is not None else datetime.now()
-        cutoff = (end - timedelta(days=lookback_days)).strftime('%Y-%m-%d %H:%M:%S')
-        until = sampled_at.strftime('%Y-%m-%d %H:%M:%S') if sampled_at is not None else None
-        return self._samples_since(cutoff, until)
+    def _usage_windows(self, candidates, *, sampled_at=None):
+        """先读取首选窗口，回退窗口共用一次较长查询。"""
+        end = (sampled_at if sampled_at is not None else datetime.now()).replace(microsecond=0)
+        until = end.strftime('%Y-%m-%d %H:%M:%S') if sampled_at is not None else None
+        preferred, *fallback = candidates
+        start = end - timedelta(days=preferred)
+        intervals = self._pool_intervals(start.strftime('%Y-%m-%d %H:%M:%S'), until)
+        yield preferred, intervals
+        if not fallback:
+            return
+
+        longest = max(candidates)
+        if longest != preferred:
+            earliest = end - timedelta(days=longest)
+            intervals = self._pool_intervals(earliest.strftime('%Y-%m-%d %H:%M:%S'), until)
+        for days in fallback:
+            start = end - timedelta(days=days)
+            yield days, [interval for interval in intervals if interval[0] >= start]
 
     def daily_usage_trend(self, days=30):
         """最近 N 天的每日用电量序列，[[label, 度], ...] 按日期升序。
@@ -496,14 +490,9 @@ class ElectricMonitor:
                 segment_start = segment_end
 
     def usage_since(self, since_str, until_str=None):
-        """计算自 since_str（可选到 until_str）以来的用电量（度）。
-
-        复用区间采样（含充值还原与异常过滤），返回 None 表示窗口内没有数据。
-        """
-        samples = self._samples_since(since_str, until_str)
-        if not samples:
-            return None
-        return round(sum(s['drop'] for s in samples), 2)
+        """累加窗口内的完整用电区间，没有区间时返回 None。"""
+        intervals = self._pool_intervals(since_str, until_str)
+        return round(sum(usage for _, _, _, usage in intervals), 2) if intervals else None
 
     def usage_curve_since(self, since_str):
         """返回按时间升序的片段终点和累计用量，供最近记录表一次切区间后查表。"""
@@ -568,80 +557,28 @@ class ElectricMonitor:
             prev = (cur_time, cur_surplus, cur_free, cur_meter)
         return intervals
 
-    def _samples_since(self, cutoff_str, until_str=None):
-        """读取历史记录并切分成相邻记录对，用于估计用电速率。
-
-        每对相邻记录产生一个样本：消耗度数 drop 与时间跨度 span（天），
-        消耗口径见 _pool_intervals（双池拆分，含充值还原与赠送到账处理）。
-
-        由于按"消耗量/时间差"计算，只要有两分钟以上的两条记录就能估计速率，
-        不要求凑齐整天，也不要求每天至少两条记录。
-
-        Returns:
-            list[dict]: [{span, drop, end}, ...]，按时间升序
-        """
-        samples = []
-        for _start, end, span, drop in self._pool_intervals(cutoff_str, until_str):
-            samples.append({
-                'span': span,
-                'drop': drop,
-                'end': end.strftime('%Y-%m-%d %H:%M:%S'),  # 区间终点（调试/日志用）
-            })
-        return samples
-
     @staticmethod
-    def _weighted_avg_rate(samples):
-        """按时间加权计算日均用电量：总下降量 / 总观测天数。
-
-        时间加权可以让跨度只有几分钟的短间隔（余额只有0.01级跳变，
-        量化噪声大）在更长间隔面前几乎不产生的影响，天然抑制噪声。
-
-        Returns:
-            (日均用量, 总观测天数)
-        """
-        total_drop = sum(s['drop'] for s in samples)
-        total_span = sum(s['span'] for s in samples)
-        if total_span <= 0:
-            return 0.0, 0.0
-        return total_drop / total_span, total_span
+    def _weighted_avg_rate(intervals):
+        """返回总消耗除以总观测天数，以及总观测天数。"""
+        total_usage = sum(usage for _, _, _, usage in intervals)
+        total_days = sum(days for _, _, days, _ in intervals)
+        return (total_usage / total_days, total_days) if total_days > 0 else (0.0, 0.0)
 
     def _select_prediction_window(self, sampled_at):
-        """选择预测窗口：优先最短窗口，样本不足时逐级放宽。
-
-        动机：宿舍用电受气温/空调驱动，用电状态变化很快（如降温后停用空调）。
-        用 30 天均值会把历史上的高耗时段也算进平均，高估消耗、低估可用天数
-        （实测短窗口日均仅为 30 天均值的约六折）。
-
-        候选窗口按「主窗口 → 2× → 4× → 全窗口」逐级放宽，
-        取第一个满足「区间数 ≥ PREDICTION_MIN_SAMPLES 且观测时长 ≥
-        PREDICTION_MIN_OBSERVED_DAYS」的窗口。
-
-        Returns:
-            (samples, window_days, used_fallback)
-            samples 为空表示连最长窗口都没有可用区间；
-            used_fallback=True 表示主窗口样本不足、已放宽到更长窗口。
-        """
+        """选择满足样本数和观测时长的最短窗口，默认依次尝试 3、7、12、30 天。"""
         primary = max(1, int(getattr(config, 'PREDICTION_RECENT_WINDOW_DAYS', 3)))
         lookback = max(primary, int(getattr(config, 'PREDICTION_LOOKBACK_DAYS', 30)))
         min_samples = max(2, int(getattr(config, 'PREDICTION_MIN_SAMPLES', 12)))
         min_observed = float(getattr(config, 'PREDICTION_MIN_OBSERVED_DAYS', 0.5))
 
-        candidates = []
-        for days in (primary, primary * 2, primary * 4, lookback):
-            if days <= lookback and days not in candidates:
-                candidates.append(days)
-        candidates.sort()
-
-        for days in candidates:
-            samples = self.collect_usage_intervals(days, sampled_at=sampled_at)
-            if not samples:
-                continue
-            total_span = sum(s['span'] for s in samples)
-            if len(samples) >= min_samples and total_span >= min_observed:
-                return samples, days, days != primary
+        secondary = 7 if primary == 3 else primary * 2
+        candidates = sorted({days for days in (primary, secondary, primary * 4, lookback) if days <= lookback})
+        for days, intervals in self._usage_windows(candidates, sampled_at=sampled_at):
+            if len(intervals) >= min_samples and sum(span for _, _, span, _ in intervals) >= min_observed:
+                return intervals, days, days != primary
 
         # 全部不满足：返回最长窗口的原始样本，由调用方按观测时长判定是否可用
-        return self.collect_usage_intervals(lookback, sampled_at=sampled_at), lookback, True
+        return intervals, lookback, True
 
     def predict(self, threshold=None):
         """预测剩余电量消耗节奏（统一入口，按数据成熟度自动选择精度）。

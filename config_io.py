@@ -8,6 +8,29 @@ from runpy import run_path
 from tempfile import NamedTemporaryFile
 
 
+CONFIG_DEFAULTS = {
+    '北邮统一身份认证': {'BUPT_USERNAME': '', 'BUPT_PASSWORD': ''},
+    '宿舍信息': {
+        'AREA_ID': 1, 'APARTMENT_ID': '', 'FLOOR_ID': '', 'ROOM_NUMBER': '',
+        'EXPECTED_APARTMENT_NAME': '', 'EXPECTED_FLOOR_NAME': '',
+    },
+    '邮件提醒': {
+        'EMAIL_SMTP_SERVER': 'smtp.qq.com', 'EMAIL_SMTP_PORT': 587,
+        'EMAIL_USERNAME': '', 'EMAIL_PASSWORD': '', 'ALERT_EMAILS': [],
+    },
+    '预警阈值（度）与检查间隔（分钟，60 表示每小时整点）': {
+        'LOW_BALANCE_THRESHOLD': 10.0, 'CHECK_FREQUENCY_MINUTES': 60,
+    },
+    '本机仪表盘': {
+        'WEB_HOST': '127.0.0.1', 'WEB_PORT': 5100, 'DEBUG_MODE': False, 'AUTO_CHECK_UPDATES': True,
+    },
+    '用电预测': {
+        'PREDICTION_ALERT_DAYS': 7, 'PREDICTION_LOOKBACK_DAYS': 30, 'PREDICTION_MAX_DAILY_RATE': 50.0,
+        'PREDICTION_RECENT_WINDOW_DAYS': 3, 'PREDICTION_MIN_SAMPLES': 12, 'PREDICTION_MIN_OBSERVED_DAYS': 0.5,
+    },
+}
+
+
 def loopback_host(host=None):
     """旧配置指定外部地址时，回退到本机 IPv4 回环地址。"""
     return host if host in ('127.0.0.1', '::1', 'localhost') else '127.0.0.1'
@@ -49,8 +72,15 @@ def initial_config(path):
     return settings
 
 
-def write_config(path, content):
+def write_config(path, settings):
+    """渲染已知配置字段，验证后原子替换，并返回实际保存的值。"""
     path = Path(path).resolve()
+    settings = {**settings, 'WEB_HOST': loopback_host(settings.get('WEB_HOST'))}
+    lines = ['# 电费监控系统配置']
+    for section, defaults in CONFIG_DEFAULTS.items():
+        lines.extend(('', f'# {section}'))
+        lines.extend(f'{name} = {settings.get(name, default)!r}' for name, default in defaults.items())
+    content = '\n'.join(lines) + '\n'
     values = {}
     exec(compile(content, str(path), 'exec'), values)
 

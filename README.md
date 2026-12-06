@@ -84,9 +84,8 @@ PREDICTION_MIN_OBSERVED_DAYS = 0.5            # 有效观测时长下限（天�
 > **`DEBUG_MODE` 必须保持 `False`**：为 `True` 时 Flask reloader 会重启进程，
 > 导致 APScheduler 跑两份、重复查询学校接口。
 
-> **新增配置项必须同时改三处**：`web.py` 的 `api_save_config` 模板、
-> `setup_config.py` 模板、`config.py.example`。`/api/config` POST 会**整文件重写**
-> `config.py`，漏掉任何一处，用户在 UI 保存一次就会丢失该配置。
+> 网页和命令行向导都通过 `config_io.py` 整文件保存 `config.py`。
+> 新增配置项时，更新 `CONFIG_DEFAULTS` 和 `config.py.example`。
 
 ### 邮箱配置
 

@@ -758,6 +758,7 @@ function showChartHistoryStatus(canvasId, statusId, needsHistory) {
     document.getElementById(canvasId).hidden = visible;
     status.hidden = !visible;
     if (visible) {
+        chartInspectors.get(canvasId)?.setPlot(null);
         const message = chartHistoryFailed ? '加载失败，点击“全部”重试' : '正在加载全部记录…';
         if (status.textContent !== message) status.textContent = message;
     }
@@ -788,8 +789,6 @@ function drawCharts() {
             const balances = all ? chartHistory.balance_trend_daily : recentCalendarDays(dailyChartData, 30);
             const gaps = all ? chartHistory.balance_gaps_daily : dailyBalanceGaps;
             drawChart('monthlyChart', balances, all ? 'all' : 'daily', gaps);
-        } else {
-            chartInspectors.get('monthlyChart')?.setPlot(null);
         }
     }
     drawDailyUsageChart();
@@ -831,17 +830,16 @@ function chartPalette() {
     return palette;
 }
 
-function drawChart(canvasId, chartData, chartType, gapUsage = []) {
-    const canvas = document.getElementById(canvasId);
+function prepareChart(canvas, data, emptyMessage) {
     if (!canvas) return;
-    const inspector = chartInspectors.get(canvasId);
+    const inspector = chartInspectors.get(canvas.id);
     inspector?.setPlot(null);
 
-    const ctx = canvas.getContext('2d');
     const width = canvas.offsetWidth;
     const height = canvas.offsetHeight;
     if (!width || !height) return;
 
+    const ctx = canvas.getContext('2d');
     const ratio = Math.min(window.devicePixelRatio || 1, 2);
     canvas.width = Math.round(width * ratio);
     canvas.height = Math.round(height * ratio);
@@ -849,15 +847,15 @@ function drawChart(canvasId, chartData, chartType, gapUsage = []) {
     ctx.clearRect(0, 0, width, height);
     const p = chartPalette();
 
-    const points = (chartData || [])
-        .map(item => ({ label: String(item[0]), value: Number(item[1]) }))
-        .filter(item => Number.isFinite(item.value));
+    const points = (data || [])
+        .map(([label, value]) => ({ label: String(label), value: Number(value) }))
+        .filter(({ value }) => Number.isFinite(value));
 
     if (points.length === 0) {
         ctx.fillStyle = p.text;
         ctx.font = '13px -apple-system, BlinkMacSystemFont, sans-serif';
         ctx.textAlign = 'center';
-        ctx.fillText('积累数据后，这里会显示电量趋势', width / 2, height / 2);
+        ctx.fillText(emptyMessage, width / 2, height / 2);
         return;
     }
 
@@ -870,6 +868,13 @@ function drawChart(canvasId, chartData, chartType, gapUsage = []) {
     };
     const chartWidth = width - margin.left - margin.right;
     const chartHeight = height - margin.top - margin.bottom;
+    return { ctx, inspector, width, height, p, points, margin, chartWidth, chartHeight, compact };
+}
+
+function drawChart(canvasId, chartData, chartType, gapUsage = []) {
+    const plotSetup = prepareChart(document.getElementById(canvasId), chartData, '积累数据后，这里会显示电量趋势');
+    if (!plotSetup) return;
+    const { ctx, inspector, width, height, p, points, margin, chartWidth, chartHeight, compact } = plotSetup;
 
     // 横轴：优先按真实时间等比分布（无记录的小时/日期不再被压缩），
     // 时间解析失败或只有一个点时退回等间距
@@ -1135,47 +1140,16 @@ function switchDailyUsageRange(days) {
 
 // 每日用电量柱状图从零起，全部记录按自然日定位。
 function drawDailyUsageChart() {
-    const canvas = document.getElementById('dailyUsageChart');
+    const canvasId = 'dailyUsageChart';
+    const canvas = document.getElementById(canvasId);
     if (!canvas) return;
-    const inspector = chartInspectors.get(canvas.id);
-    inspector?.setPlot(null);
     const all = dailyUsageRange === 'all';
-    if (showChartHistoryStatus('dailyUsageChart', 'usageHistoryStatus', all)) return;
-
-    const ctx = canvas.getContext('2d');
-    const width = canvas.offsetWidth;
-    const height = canvas.offsetHeight;
-    if (!width || !height) return;
-
-    const ratio = Math.min(window.devicePixelRatio || 1, 2);
-    canvas.width = Math.round(width * ratio);
-    canvas.height = Math.round(height * ratio);
-    ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
-    ctx.clearRect(0, 0, width, height);
-    const p = chartPalette();
+    if (showChartHistoryStatus(canvasId, 'usageHistoryStatus', all)) return;
 
     const usage = all ? chartHistory.daily_usage : recentCalendarDays(dailyUsageData, dailyUsageRange);
-    const points = usage
-        .map(item => ({ label: String(item[0]), value: Number(item[1]) }))
-        .filter(item => Number.isFinite(item.value));
-
-    if (points.length === 0) {
-        ctx.fillStyle = p.text;
-        ctx.font = '13px -apple-system, BlinkMacSystemFont, sans-serif';
-        ctx.textAlign = 'center';
-        ctx.fillText('积累数据后，这里会显示每日用电量', width / 2, height / 2);
-        return;
-    }
-
-    const compact = width < 620;
-    const margin = {
-        top: 26,
-        right: compact ? 16 : 24,
-        bottom: 40,
-        left: compact ? 48 : 58
-    };
-    const chartWidth = width - margin.left - margin.right;
-    const chartHeight = height - margin.top - margin.bottom;
+    const plotSetup = prepareChart(canvas, usage, '积累数据后，这里会显示每日用电量');
+    if (!plotSetup) return;
+    const { ctx, inspector, width, height, p, points, margin, chartWidth, chartHeight } = plotSetup;
 
     const maxUsage = points.reduce((max, point) => Math.max(max, point.value), 0);
     const { step, ticks } = usageScale(maxUsage);
@@ -1530,11 +1504,6 @@ function displayLogs(logs) {
 
     // 日志按最新在前渲染，保持在顶部即可看到最新条目
     logContent.parentElement.scrollTop = 0;
-}
-
-// 过滤日志
-function filterLogs() {
-    refreshLogs(null);
 }
 
 // 清空日志

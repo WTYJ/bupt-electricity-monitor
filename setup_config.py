@@ -6,9 +6,8 @@
 
 import os
 import getpass
-from datetime import datetime
 
-from config_io import loopback_host, write_config
+from config_io import write_config
 
 
 def _load_existing_config():
@@ -114,19 +113,6 @@ def find_room(username, password, area, target, *, apartment=None):
     raise RoomLookupError('未找到该房间，请核对公寓名称和完整房间号')
 
 
-def _lookup_room():
-    """保留命令行向导的房间搜索入口。"""
-    try:
-        room = find_room(
-            _lookup_room.username, _lookup_room.password, _lookup_room.area or '1', _lookup_room.room_name,
-        )
-    except RoomLookupError as exc:
-        print(f"   ❌ {exc}")
-        return None
-    print(f"   ✅ 找到: {room['EXPECTED_APARTMENT_NAME']}")
-    return room
-
-
 def setup_config():
     """配置向导"""
     print("=" * 60)
@@ -198,15 +184,15 @@ def setup_config():
         redetect = True
 
     if redetect:
-        _lookup_room.username = username
-        _lookup_room.password = password
-        _lookup_room.area = '1'
         print("   校区：西土城校区")
-        _lookup_room.room_name = input("   房间名 (如: 10-1001): ").strip()
-        dorm = _lookup_room()
-        if dorm is None:
+        room_name = input("   房间名 (如: 10-1001): ").strip()
+        try:
+            dorm = find_room(username, password, '1', room_name)
+        except RoomLookupError as exc:
+            print(f"   ❌ {exc}")
             print("   ❌ 宿舍信息查询失败，配置取消（可重新运行本向导）")
             return False
+        print(f"   ✅ 找到: {dorm['EXPECTED_APARTMENT_NAME']}")
     else:
         dorm = {k: old[k] for k in dorm_keys}
         dorm['EXPECTED_FLOOR_NAME'] = old.get('EXPECTED_FLOOR_NAME', '')
@@ -240,52 +226,17 @@ def setup_config():
         print("配置取消")
         return False
 
-    now = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
-    config_content = f"""# 配置文件 - 电费自动提醒系统
-# 自动生成于 {now}
-
-# 北邮统一身份认证用户名和密码
-BUPT_USERNAME = {username!r}
-BUPT_PASSWORD = {password!r}
-
-# 宿舍信息（缺少这些字段时程序会查询错误的默认房间！）
-AREA_ID = {dorm['AREA_ID']}
-APARTMENT_ID = {str(dorm['APARTMENT_ID'])!r}
-FLOOR_ID = {str(dorm['FLOOR_ID'])!r}
-ROOM_NUMBER = {str(dorm['ROOM_NUMBER'])!r}
-EXPECTED_APARTMENT_NAME = {dorm['EXPECTED_APARTMENT_NAME']!r}
-EXPECTED_FLOOR_NAME = {dorm.get('EXPECTED_FLOOR_NAME', '')!r}
-
-# 邮件发送配置
-EMAIL_SMTP_SERVER = {smtp_server!r}
-EMAIL_SMTP_PORT = {smtp_port}
-EMAIL_USERNAME = {email_user!r}
-EMAIL_PASSWORD = {email_pass!r}
-ALERT_EMAILS = [{alert_email!r}]
-
-# 电量预警阈值（度）：低于此值发邮件，页面显示/横幅/预测预警均用此值
-LOW_BALANCE_THRESHOLD = {low_threshold}
-
-# 检查频率（分钟）：设为 60 则每小时整点检查
-CHECK_FREQUENCY_MINUTES = {check_frequency}
-
-# Web服务配置
-WEB_HOST = {loopback_host(old.get('WEB_HOST'))!r}
-WEB_PORT = {web_port}
-DEBUG_MODE = False
-AUTO_CHECK_UPDATES = {old.get('AUTO_CHECK_UPDATES', True)!r}
-
-# 预测系统配置
-PREDICTION_ALERT_DAYS = 7
-PREDICTION_LOOKBACK_DAYS = 30
-PREDICTION_MAX_DAILY_RATE = 50.0
-PREDICTION_RECENT_WINDOW_DAYS = 3
-PREDICTION_MIN_SAMPLES = 12
-PREDICTION_MIN_OBSERVED_DAYS = 0.5
-"""
-
+    settings = old | dorm | {
+        'BUPT_USERNAME': username, 'BUPT_PASSWORD': password,
+        'APARTMENT_ID': str(dorm['APARTMENT_ID']), 'FLOOR_ID': str(dorm['FLOOR_ID']),
+        'ROOM_NUMBER': str(dorm['ROOM_NUMBER']),
+        'EMAIL_SMTP_SERVER': smtp_server, 'EMAIL_SMTP_PORT': smtp_port,
+        'EMAIL_USERNAME': email_user, 'EMAIL_PASSWORD': email_pass, 'ALERT_EMAILS': [alert_email],
+        'LOW_BALANCE_THRESHOLD': low_threshold, 'CHECK_FREQUENCY_MINUTES': check_frequency,
+        'WEB_PORT': web_port, 'DEBUG_MODE': False,
+    }
     try:
-        write_config(config_file, config_content)
+        write_config(config_file, settings)
     except (OSError, SyntaxError, NameError) as e:
         print(f"❌ 配置保存失败: {e}")
         return False

@@ -12,14 +12,12 @@ create_app(monitor, reschedule, updates, next_check) 返回配置好的 Flask �
 约定：
 - 手动检查与定时检查共用 monitor.run_check，不另写检查逻辑。
 - 全系统只有一个阈值 config.LOW_BALANCE_THRESHOLD。
-- /api/config POST 会整文件重写 config.py，新增配置项必须同步改
-  web.py 模板、setup_config.py 模板、config.py.example 三处。
+- /api/config POST 通过 config_io 整文件重写 config.py。
 """
 
 import bisect
 import csv
 import io
-import json
 import logging
 import math
 import re
@@ -31,7 +29,7 @@ import config
 from flask import Flask, abort, jsonify, render_template, request, send_file
 from werkzeug.sansio.utils import host_is_trusted
 
-from config_io import check_frequency_minutes, loopback_host, setup_required, write_config
+from config_io import check_frequency_minutes, setup_required, write_config
 from log_access import clear_logs, recent_logs
 from monitor import CheckInProgress, run_check, failed_prediction
 from setup_config import RoomLookupError, find_room
@@ -57,11 +55,6 @@ def create_app(monitor, reschedule=None, *, updates=None, next_check=None):
             # 浏览器写入只接受本仪表盘发起的请求，兼容不发送浏览器头的本地脚本。
             if (origin is not None and origin != request.host_url.rstrip('/')) or site in ('cross-site', 'same-site'):
                 abort(403)
-
-    # 模板过滤器：把列表/字典序列化为 JSON（index.html 的图表数据用）
-    @app.template_filter('tojsonfilter')
-    def to_json_filter(value):
-        return json.dumps(value, ensure_ascii=False)
 
     # 模板过滤器：把数据库里的记录状态翻译成中文。
     # 库里存的是 'success' 这类英文枚举（历史 480+ 条，不动数据），只在渲染层翻译。
@@ -263,56 +256,7 @@ def create_app(monitor, reschedule=None, *, updates=None, next_check=None):
     # ── 配置 API ─────────────────────────────────────────────────
 
     def _save_web_config(updates, *, reschedule_checks=True):
-        """用同一配置模板保存网页设置。"""
-        values = vars(config) | updates
-        config_content = f'''#!/usr/bin/env python3
-# -*- coding: utf-8 -*-
-"""
-电费自动提醒系统配置文件
-"""
-
-# 北邮统一身份认证账号
-BUPT_USERNAME = {values.get('BUPT_USERNAME', '')!r}
-BUPT_PASSWORD = {values.get('BUPT_PASSWORD', '')!r}
-
-# 宿舍信息（缺失时程序会查询错误的默认房间！）
-AREA_ID = {values.get('AREA_ID', 1)}
-APARTMENT_ID = {values.get('APARTMENT_ID', '')!r}
-FLOOR_ID = {values.get('FLOOR_ID', '')!r}
-ROOM_NUMBER = {values.get('ROOM_NUMBER', '')!r}
-EXPECTED_APARTMENT_NAME = {values.get('EXPECTED_APARTMENT_NAME', '')!r}
-EXPECTED_FLOOR_NAME = {values.get('EXPECTED_FLOOR_NAME', '')!r}
-
-# 邮箱配置
-EMAIL_USERNAME = {values.get('EMAIL_USERNAME', '')!r}
-EMAIL_PASSWORD = {values.get('EMAIL_PASSWORD', '')!r}
-EMAIL_SMTP_SERVER = {values.get('EMAIL_SMTP_SERVER', 'smtp.qq.com')!r}
-EMAIL_SMTP_PORT = {values.get('EMAIL_SMTP_PORT', 587)}
-
-# 提醒邮箱列表
-ALERT_EMAILS = {values.get('ALERT_EMAILS', [])!r}
-
-# 预警阈值（度）：低于此值发邮件，页面显示/横幅/预测预警均使用此值
-LOW_BALANCE_THRESHOLD = {values.get('LOW_BALANCE_THRESHOLD', 10.0)!r}
-
-# 检查频率（分钟）：设置后按此间隔检查；删除此行则每小时整点检查
-CHECK_FREQUENCY_MINUTES = {values.get('CHECK_FREQUENCY_MINUTES', check_frequency_minutes(config))!r}
-
-# Web服务配置
-WEB_HOST = {loopback_host(values.get('WEB_HOST'))!r}
-WEB_PORT = {values.get('WEB_PORT', 5100)}
-DEBUG_MODE = {values.get('DEBUG_MODE', False)}
-AUTO_CHECK_UPDATES = {values.get('AUTO_CHECK_UPDATES', True)!r}
-
-# 预测系统配置
-PREDICTION_ALERT_DAYS = {values.get('PREDICTION_ALERT_DAYS', 7)}
-PREDICTION_LOOKBACK_DAYS = {values.get('PREDICTION_LOOKBACK_DAYS', 30)}
-PREDICTION_MAX_DAILY_RATE = {values.get('PREDICTION_MAX_DAILY_RATE', 50.0)}
-PREDICTION_RECENT_WINDOW_DAYS = {values.get('PREDICTION_RECENT_WINDOW_DAYS', 3)}
-PREDICTION_MIN_SAMPLES = {values.get('PREDICTION_MIN_SAMPLES', 12)}
-PREDICTION_MIN_OBSERVED_DAYS = {values.get('PREDICTION_MIN_OBSERVED_DAYS', 0.5)}
-'''
-        vars(config).update(write_config(config.__file__, config_content))
+        vars(config).update(write_config(config.__file__, vars(config) | updates))
         if reschedule_checks and reschedule:
             reschedule()
 

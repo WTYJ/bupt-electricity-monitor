@@ -277,7 +277,7 @@
                     <section id="logsCard" class="settings-log" aria-labelledby="logsHeading">
                         <h4 id="logsHeading">系统日志</h4>
                         <div class="log-controls">
-                            <select id="logLevel" onchange="filterLogs()" aria-label="日志级别">
+                            <select id="logLevel" onchange="refreshLogs()" aria-label="日志级别">
                                 <option value="all">所有级别</option>
                                 <option value="INFO">信息</option>
                                 <option value="WARNING">警告</option>
@@ -362,11 +362,11 @@
 
     <div id="chartData"
          data-revision="{{ revision }}"
-         data-hourly='{{ (stats.balance_trend_hourly | tojsonfilter) | safe if (stats.balance_trend_hourly) else "[]" }}'
-         data-daily='{{ (stats.balance_trend_daily | tojsonfilter) | safe if (stats.balance_trend_daily) else "[]" }}'
-         data-hourly-gaps='{{ stats.balance_gaps_hourly | default([]) | tojson }}'
-         data-daily-gaps='{{ stats.balance_gaps_daily | default([]) | tojson }}'
-         data-daily-usage='{{ (stats.daily_usage | tojsonfilter) | safe if (stats.daily_usage) else "[]" }}'
+         data-hourly='{{ stats.balance_trend_hourly | tojson }}'
+         data-daily='{{ stats.balance_trend_daily | tojson }}'
+         data-hourly-gaps='{{ stats.balance_gaps_hourly | tojson }}'
+         data-daily-gaps='{{ stats.balance_gaps_daily | tojson }}'
+         data-daily-usage='{{ stats.daily_usage | tojson }}'
          hidden>
     </div>
 

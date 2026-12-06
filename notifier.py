@@ -18,16 +18,6 @@ import config
 import storage
 
 
-def get_recipients(settings=None):
-    """解析预警收件人列表（统一使用 ALERT_EMAILS）"""
-    if settings is None:
-        settings = vars(config)
-    emails = settings.get('ALERT_EMAILS')
-    if emails:
-        return list(emails)
-    return []
-
-
 def _send(subject, body):
     """
     通过 SMTP 把邮件发给所有收件人
@@ -37,7 +27,7 @@ def _send(subject, body):
     """
     # 同一批邮件使用同一份配置，避免网页保存时混用新旧发件设置。
     settings = vars(config).copy()
-    recipients = get_recipients(settings)
+    recipients = list(settings.get('ALERT_EMAILS') or [])
     if not recipients:
         logging.warning("未配置预警邮箱，跳过邮件发送")
         return 0
