@@ -375,16 +375,25 @@ class ElectricMonitor:
         }
 
     def balance_history(self, since=None, *, hourly=False, start_at=None):
-        """返回实测余额及各缺测区间的估算用量。"""
+        """返回实测余额及各缺测区间的估算用量。
+
+        固定窗口（指定 since 或 start_at）会向前追溯一条历史有效桶，
+        用于支撑跨窗口左边界的纯耗电虚线；缺测项格式为
+        (left_label, right_label, used, pure_consumption)。
+        """
         bucket = "strftime('%Y-%m-%d %H:00:00', timestamp)" if hourly else "date(timestamp)"
         period = timedelta(hours=1) if hourly else timedelta(days=1)
         samples = storage.balance_trend(
             bucket, since, drop_early_tail=not hourly, start_at=start_at, include_timestamp=True,
         )
         points = [(label, balance) for label, balance, _ in samples]
+        leading = None
+        if samples and (since is not None or start_at is not None):
+            leading = storage.previous_balance_sample(bucket, samples[0][0], drop_early_tail=not hourly)
+        series = ([leading] if leading else []) + samples
         gaps = [
-            (left, right)
-            for left, right in zip(samples, samples[1:])
+            (left, right, left is leading)
+            for left, right in zip(series, series[1:])
             if datetime.fromisoformat(right[0]) - datetime.fromisoformat(left[0]) > period
         ]
         if not gaps:
@@ -392,20 +401,31 @@ class ElectricMonitor:
 
         # 按真正的采样时刻取区间，避免把起止日其余用量也算进断档。
         intervals = {
-            start: (end, usage)
-            for start, end, _, usage in self._pool_intervals(gaps[0][0][2], gaps[-1][1][2])
+            start: (end, usage, pure)
+            for start, end, _, usage, pure in self._pool_intervals(
+                gaps[0][0][2], gaps[-1][1][2], include_pure=True,
+            )
         }
         estimates = []
-        for (left_label, _, left_time), (right_label, _, right_time) in gaps:
+        for (left_label, left_balance, left_time), (right_label, right_balance, right_time), is_leading in gaps:
             cursor = datetime.fromisoformat(left_time)
             end = datetime.fromisoformat(right_time)
             used = 0.0
+            pure_consumption = True
             while cursor < end and cursor in intervals:
-                cursor, usage = intervals[cursor]
+                cursor, usage, pure = intervals[cursor]
                 used += usage
-            # 有被过滤的异常区间时无法覆盖整个断档，保留空白。
-            if cursor == end:
-                estimates.append((left_label, right_label, used))
+                pure_consumption = pure_consumption and pure
+            if pure_consumption:
+                pure_consumption = (
+                    left_balance is not None
+                    and right_balance is not None
+                    and abs((float(left_balance) - float(right_balance)) - used) <= 0.01
+                )
+            # 有被过滤的异常区间时无法覆盖整个断档，保留空白；
+            # 跨窗口左边界时采用保守策略：仅纯耗电断档输出估算，有充值/赠送时不推算起点。
+            if cursor == end and (not is_leading or pure_consumption):
+                estimates.append((left_label, right_label, used, pure_consumption))
         return points, estimates
 
     def avg_daily_usage(self, preferred_days=7):
@@ -510,7 +530,7 @@ class ElectricMonitor:
             cums.append(round(completed_days + round(day_usage, 2), 2))
         return ends, cums
 
-    def _pool_intervals(self, cutoff_str, until_str=None, *, include_previous=False):
+    def _pool_intervals(self, cutoff_str, until_str=None, *, include_previous=False, include_pure=False):
         """相邻记录对的用电区间：(start, end, span天, 消耗度数)。
 
         学校赠送池（freeEnd）优先扣费，消耗按两个池子分别计算再相加：
@@ -518,6 +538,7 @@ class ElectricMonitor:
         - 赠送池下降 = 赠送消耗；赠送池上升 = 学校到账，该区间赠送消耗记 0（误差<1度/区间）
         - 付费池未上升且无赠送到账时，用可比的累计示数识别被耗电抵消的充值
         - 折算日均超过 PREDICTION_MAX_DAILY_RATE 的区间视为异常丢弃
+        - include_pure=True 时附加第 5 项，表示该区间是否未发生充值或赠送到账
         """
         try:
             rows = storage.balances_with_raw_since(cutoff_str, include_previous=include_previous)
@@ -550,10 +571,16 @@ class ElectricMonitor:
                 paid = paid_change if paid_change >= 0 else snap_recharge_amount(-paid_change) + paid_change
                 drop = max(paid, 0.0) + max(0.0, prev_free - cur_free)
                 max_usage = max_daily_rate * span
+                hidden = 0
                 if paid_change >= 0 and prev_free >= cur_free:
-                    drop += _hidden_recharge(prev_meter, cur_meter, drop, max_usage)
+                    hidden = _hidden_recharge(prev_meter, cur_meter, drop, max_usage)
+                    drop += hidden
                 if span > 0 and drop <= max_usage:
-                    intervals.append((prev_time, cur_time, span, drop))
+                    if include_pure:
+                        pure = paid_change >= 0 and prev_free >= cur_free and hidden == 0
+                        intervals.append((prev_time, cur_time, span, drop, pure))
+                    else:
+                        intervals.append((prev_time, cur_time, span, drop))
             prev = (cur_time, cur_surplus, cur_free, cur_meter)
         return intervals
 

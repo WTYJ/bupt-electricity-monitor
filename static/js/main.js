@@ -765,13 +765,24 @@ function showChartHistoryStatus(canvasId, statusId, needsHistory) {
     return visible;
 }
 
-function recentCalendarDays(data, days) {
+function calendarDateString(daysAgo = 0) {
     const today = new Date();
-    const year = today.getFullYear();
-    const month = today.getMonth();
-    const day = today.getDate();
-    const start = new Date(Date.UTC(year, month, day - days + 1)).toISOString().slice(0, 10);
-    const end = new Date(Date.UTC(year, month, day)).toISOString().slice(0, 10);
+    return new Date(Date.UTC(today.getFullYear(), today.getMonth(), today.getDate() - daysAgo))
+        .toISOString()
+        .slice(0, 10);
+}
+
+function recentHourWindowStart() {
+    const start = new Date();
+    start.setMinutes(0, 0, 0);
+    start.setHours(start.getHours() - 23);
+    const pad = value => String(value).padStart(2, '0');
+    return `${start.getFullYear()}-${pad(start.getMonth() + 1)}-${pad(start.getDate())} ${pad(start.getHours())}:00:00`;
+}
+
+function recentCalendarDays(data, days) {
+    const start = calendarDateString(days - 1);
+    const end = calendarDateString(0);
     return (data || []).filter(([label]) => label >= start && label <= end);
 }
 
@@ -780,15 +791,16 @@ function drawCharts() {
     const estimateNote = document.getElementById('trendEstimateNote');
     if (estimateNote) estimateNote.hidden = true;
     if (currentChart === 'hourly') {
-        drawChart('hourlyChart', hourlyChartData, 'hourly', hourlyBalanceGaps);
+        drawChart('hourlyChart', hourlyChartData, 'hourly', hourlyBalanceGaps, recentHourWindowStart());
     } else if (currentChart === 'daily') {
-        drawChart('dailyChart', recentCalendarDays(dailyChartData, 7), 'daily', dailyBalanceGaps);
+        drawChart('dailyChart', recentCalendarDays(dailyChartData, 7), 'daily', dailyBalanceGaps, calendarDateString(6));
     } else {
         const all = currentChart === 'all';
         if (!showChartHistoryStatus('monthlyChart', 'balanceHistoryStatus', all)) {
             const balances = all ? chartHistory.balance_trend_daily : recentCalendarDays(dailyChartData, 30);
             const gaps = all ? chartHistory.balance_gaps_daily : dailyBalanceGaps;
-            drawChart('monthlyChart', balances, all ? 'all' : 'daily', gaps);
+            const windowStart = all ? null : calendarDateString(29);
+            drawChart('monthlyChart', balances, all ? 'all' : 'daily', gaps, windowStart);
         }
     }
     drawDailyUsageChart();
@@ -871,18 +883,50 @@ function prepareChart(canvas, data, emptyMessage) {
     return { ctx, inspector, width, height, p, points, margin, chartWidth, chartHeight, compact };
 }
 
-function drawChart(canvasId, chartData, chartType, gapUsage = []) {
+function drawChart(canvasId, chartData, chartType, gapUsage = [], windowStartLabel = null) {
     const plotSetup = prepareChart(document.getElementById(canvasId), chartData, '积累数据后，这里会显示电量趋势');
     if (!plotSetup) return;
     const { ctx, inspector, width, height, p, points, margin, chartWidth, chartHeight, compact } = plotSetup;
 
     // 横轴：优先按真实时间等比分布（无记录的小时/日期不再被压缩），
-    // 时间解析失败或只有一个点时退回等间距
-    const times = points.map(({label}) => Date.parse(label.replace(' ', 'T')));
-    const start = times[0];
+    // 时间解析失败或只有一个点（且无跨左边界估算）时退回等间距
+    const parseChartTime = label => Date.parse(String(label).replace(' ', 'T'));
+    const times = points.map(({ label }) => parseChartTime(label));
+    let leadingEstimate = null;
+    if (windowStartLabel && points.length > 0 && Number.isFinite(times[0])) {
+        const windowStartTime = parseChartTime(windowStartLabel);
+        if (Number.isFinite(windowStartTime) && windowStartTime < times[0]) {
+            const firstPoint = points[0];
+            const leadingGap = (gapUsage || []).find(
+                ([gapStart, gapEnd, usage, pure]) =>
+                    gapEnd === firstPoint.label &&
+                    pure === true &&
+                    Number.isFinite(usage) &&
+                    usage >= 0 &&
+                    parseChartTime(gapStart) < windowStartTime
+            );
+            if (leadingGap) {
+                const gapStartTime = parseChartTime(leadingGap[0]);
+                const totalSpan = times[0] - gapStartTime;
+                const visibleSpan = times[0] - windowStartTime;
+                if (totalSpan > 0 && visibleSpan > 0) {
+                    const startValue = firstPoint.value + leadingGap[2] * (visibleSpan / totalSpan);
+                    if (Number.isFinite(startValue) && startValue > 0) {
+                        leadingEstimate = {
+                            startLabel: windowStartLabel,
+                            startTime: windowStartTime,
+                            startValue,
+                        };
+                    }
+                }
+            }
+        }
+    }
+
+    const start = leadingEstimate ? leadingEstimate.startTime : times[0];
     const end = times.at(-1);
     const span = end - start;
-    const useTime = span > 0 && times.every(Number.isFinite);
+    const useTime = span > 0 && Number.isFinite(start) && times.every(Number.isFinite);
     const stepX = chartWidth / Math.max(points.length - 1, 1);
     const xForTime = time => margin.left + (span > 0 ? (time - start) / span * chartWidth : 0);
     const positions = times.map((time, index) => useTime ? xForTime(time) : margin.left + stepX * index);
@@ -897,27 +941,37 @@ function drawChart(canvasId, chartData, chartType, gapUsage = []) {
         }
     }
     segments.push([first, points.length - 1]);
-    const usageByStart = new Map(gapUsage.map(([start, end, usage]) => [start, { end, usage }]));
+    const usageByStart = new Map(gapUsage.map(([gapStart, gapEnd, usage]) => [gapStart, { end: gapEnd, usage }]));
     const estimates = [];
+    if (leadingEstimate) {
+        estimates.push({
+            startX: xForTime(leadingEstimate.startTime),
+            startValue: leadingEstimate.startValue,
+            endX: pointX(0),
+            endValue: points[0].value,
+        });
+    }
     for (let i = 1; i < segments.length; i++) {
         const left = segments[i - 1][1];
         const right = segments[i][0];
-        const start = points[left];
-        const gap = usageByStart.get(start.label);
-        if (!gap || gap.end !== points[right].label || start.value <= 0) continue;
+        const gapStart = points[left];
+        const gap = usageByStart.get(gapStart.label);
+        if (!gap || gap.end !== points[right].label || gapStart.value <= 0) continue;
         if (!Number.isFinite(gap.usage) || gap.usage < 0) continue;
         // 充值时间未知。只绘制耗电部分，余额估算到零后停止。
-        const fraction = gap.usage > start.value ? start.value / gap.usage : 1;
+        const fraction = gap.usage > gapStart.value ? gapStart.value / gap.usage : 1;
         estimates.push({
-            left,
+            startX: pointX(left),
+            startValue: gapStart.value,
             endX: pointX(left) + (pointX(right) - pointX(left)) * fraction,
-            endValue: Math.max(0, start.value - gap.usage),
+            endValue: Math.max(0, gapStart.value - gap.usage),
         });
     }
 
     const balances = points.map(item => item.value);
-    const dataMax = Math.max(...balances);
-    const dataMin = Math.min(...balances, ...estimates.map(item => item.endValue));
+    const estimateValues = estimates.flatMap(item => [item.startValue, item.endValue]);
+    const dataMax = Math.max(...balances, ...estimateValues);
+    const dataMin = Math.min(...balances, ...estimateValues);
     const padding = (dataMax - dataMin || Math.max(Math.abs(dataMax) * 0.08, 1)) * 0.12;
     const lower = dataMin < 0 ? dataMin - padding : Math.max(0, dataMin - padding);
     const upper = dataMax + padding;
@@ -971,8 +1025,8 @@ function drawChart(canvasId, chartData, chartType, gapUsage = []) {
         ctx.strokeStyle = p.text;
         ctx.lineWidth = 1.5;
         ctx.beginPath();
-        for (const { left, endX, endValue } of estimates) {
-            ctx.moveTo(pointX(left), pointY(points[left].value));
+        for (const { startX, startValue, endX, endValue } of estimates) {
+            ctx.moveTo(startX, pointY(startValue));
             ctx.lineTo(endX, pointY(endValue));
         }
         ctx.stroke();
@@ -1032,14 +1086,19 @@ function drawChart(canvasId, chartData, chartType, gapUsage = []) {
     // 3. 最后一个点（最新数据）必标，且优先保留带日期的形式
     const LABEL_GAP_X = 6; // 相邻标签之间至少留出的水平间隙
 
+    const labelAnchors = leadingEstimate
+        ? [{ label: leadingEstimate.startLabel, x: xForTime(leadingEstimate.startTime) },
+           ...points.map((point, index) => ({ label: point.label, x: pointX(index) }))]
+        : points.map((point, index) => ({ label: point.label, x: pointX(index) }));
+
     const buildLabel = (index) => {
         if (chartType === 'hourly') {
-            const date = new Date(String(points[index].label).replace(' ', 'T'));
+            const date = new Date(String(labelAnchors[index].label).replace(' ', 'T'));
             if (!Number.isFinite(date.getTime())) return { text: '', full: false };
             const hh = date.getHours();
             // 跨天时，首个点和换日的那个点带上日期
             const prev = index > 0
-                ? new Date(String(points[index - 1].label).replace(' ', 'T'))
+                ? new Date(String(labelAnchors[index - 1].label).replace(' ', 'T'))
                 : null;
             const isDayStart = !prev || !Number.isFinite(prev.getTime())
                 || prev.getDate() !== date.getDate()
@@ -1049,7 +1108,7 @@ function drawChart(canvasId, chartData, chartType, gapUsage = []) {
                 : hh + '时';
             return { text, full: isDayStart };
         }
-        const date = new Date(points[index].label + 'T00:00:00');
+        const date = new Date(labelAnchors[index].label + 'T00:00:00');
         return Number.isFinite(date.getTime())
             ? { text: (date.getMonth() + 1) + '/' + date.getDate(), full: false }
             : { text: '', full: false };
@@ -1059,33 +1118,33 @@ function drawChart(canvasId, chartData, chartType, gapUsage = []) {
     ctx.font = '10px -apple-system, BlinkMacSystemFont, sans-serif';
     ctx.textAlign = 'center';
 
-    const builtLabels = points.map((_, i) => buildLabel(i));
+    const builtLabels = labelAnchors.map((_, i) => buildLabel(i));
     const labelW = builtLabels.map(l => (l.text ? ctx.measureText(l.text).width : 0));
 
     // 放置顺序：带日期的标签优先（它们是时间轴的锚点），其次从右往左，
     // 保证最新点在右、且日期锚点不会被同日的纯小时标签挤掉。
     const order = [];
-    for (let i = points.length - 1; i >= 0; i--) {
+    for (let i = labelAnchors.length - 1; i >= 0; i--) {
         if (!labelW[i]) continue;
         if (builtLabels[i].full) order.push(i);
     }
-    for (let i = points.length - 1; i >= 0; i--) {
+    for (let i = labelAnchors.length - 1; i >= 0; i--) {
         if (!labelW[i]) continue;
         if (!builtLabels[i].full) order.push(i);
     }
     // 最新点提到最前，确保它一定被放置
-    const lastIdx = points.length - 1;
+    const lastIdx = labelAnchors.length - 1;
     const li = order.indexOf(lastIdx);
     if (li > 0) {
         order.splice(li, 1);
         order.unshift(lastIdx);
     }
 
-    const keep = new Array(points.length).fill(false);
+    const keep = new Array(labelAnchors.length).fill(false);
     const placed = []; // [{left, right}]
     order.forEach((i) => {
         const w = labelW[i];
-        const cx = pointX(i);
+        const cx = labelAnchors[i].x;
         let left = cx - w / 2;
         let right = cx + w / 2;
         // 首尾标签贴边时把文本整体内移，避免被画布边缘裁掉
@@ -1104,11 +1163,11 @@ function drawChart(canvasId, chartData, chartType, gapUsage = []) {
         }
     });
 
-    points.forEach((point, index) => {
+    labelAnchors.forEach((anchor, index) => {
         if (!keep[index] || !builtLabels[index].text) return;
         // 与放置阶段一致：贴边时把文本中心内移
         const w = labelW[index];
-        const cx = pointX(index);
+        const cx = anchor.x;
         let drawX = cx;
         if (cx - w / 2 < margin.left - 8) {
             drawX = margin.left - 8 + w / 2;

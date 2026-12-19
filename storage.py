@@ -235,6 +235,27 @@ def balance_trend(bucket_expr, since_expr=None, drop_early_tail=False, *, start_
         ''', params).fetchall()
 
 
+def previous_balance_sample(bucket_expr, before_label, drop_early_tail=False):
+    """返回早于 before_label 的最近一个有效采样桶 (label, balance, timestamp)。"""
+    tail_filter = "AND CAST(strftime('%H', timestamp) AS INTEGER) >= 12" if drop_early_tail else ''
+    with _connect() as conn:
+        return conn.execute(f'''
+            SELECT label, balance, timestamp FROM (
+                SELECT {bucket_expr} AS label, balance, timestamp,
+                       ROW_NUMBER() OVER (
+                           PARTITION BY {bucket_expr}
+                           ORDER BY timestamp DESC, id DESC
+                       ) AS rn
+                FROM electric_records
+                WHERE balance IS NOT NULL AND timestamp IS NOT NULL
+                  AND {bucket_expr} < ?
+            )
+            WHERE rn = 1 AND label IS NOT NULL {tail_filter}
+            ORDER BY label DESC
+            LIMIT 1
+        ''', (before_label,)).fetchone()
+
+
 def max_record_timestamp():
     """最新有效记录的时间戳（前端版本探针用）"""
     with _connect() as conn:
